@@ -1,7 +1,6 @@
 import AppKit
 import CoreGraphics
 import Foundation
-import IOKit
 
 struct MonitoringLifecycle {
     enum Event: Sendable {
@@ -56,12 +55,9 @@ final class MonitoringSessionEvents {
     static func screenLockStatus() -> Bool? {
         guard let session = CGSessionCopyCurrentDictionary() as? [String: Any],
               session[kCGSessionOnConsoleKey as String] as? Bool == true else { return nil }
-        let root = IORegistryGetRootEntry(kIOMainPortDefault)
-        guard root != 0 else { return nil }
-        defer { IOObjectRelease(root) }
-        // The registry property is optional. A missing value never implies unlock.
-        return IORegistryEntryCreateCFProperty(root, "IOConsoleLocked" as CFString, kCFAllocatorDefault, 0)?
-            .takeRetainedValue() as? Bool
+        // The per-session field is optional. Missing data and global console
+        // deadlines cannot confirm that this session unlocked.
+        return session["CGSSessionScreenIsLocked"] as? Bool
     }
 
     func start(workspace: NotificationCenter = NSWorkspace.shared.notificationCenter,
