@@ -119,10 +119,10 @@ enum RazerAdditionalAudioBattery {
         case .battery(let level, let state):
             percent = level
             charging = state
-            switch state {
-            case true: detail = "protocol.charging"
-            case false: detail = "protocol.reported"
-            case nil: detail = "protocol.chargeUnknown"
+            if let state {
+                detail = state ? "protocol.charging" : "protocol.reported"
+            } else {
+                detail = "protocol.chargeUnknown"
             }
         case .offline:
             (percent, charging, detail) = (nil, nil, "protocol.receiverUnlinked")
