@@ -37,7 +37,10 @@ mounted=1
 installed="$stage/mount/$(basename "$app")"
 test "$(readlink "$stage/mount/Applications")" = /Applications
 codesign --verify --deep --strict "$installed"
-lipo -verify_arch arm64 x86_64 "$installed/Contents/MacOS/$binary"
+architectures=$(lipo -archs "$installed/Contents/MacOS/$binary")
+for arch in arm64 x86_64; do
+    [[ " $architectures " == *" $arch "* ]] || { echo "Missing $arch slice" >&2; exit 1; }
+done
 diff -qr "$app" "$installed"
 hdiutil detach "$stage/mount"
 mounted=0
