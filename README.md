@@ -1,3 +1,5 @@
+> **macOS 用户** · 这是由 JuuWaii 独立维护的非官方适配分支。请查看[安装与构建说明](macos/README.md)和[设备兼容性与实测范围](macos/VALIDATION.md)。下方的版本徽章和 Windows 下载链接指向上游项目。
+
 <div align="center">
 
 <img src="assets/logo.png" width="96" height="96" alt="无线设备电量监控" />
@@ -21,7 +23,6 @@
 
 **简体中文** | [English](README.en.md) | [Русский](README.ru.md)
 
-[macOS 本地适配与构建](macos/README.md)
 
 <br/>
 
