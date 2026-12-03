@@ -304,7 +304,7 @@ struct OpeningPromptView: View {
                     Button(model.t("dialog.star.later"), action: close).keyboardShortcut(.cancelAction)
                     Spacer()
                     Button(model.t("dialog.star.action")) {
-                        NSWorkspace.shared.open(Updates.releases.deletingLastPathComponent())
+                        NSWorkspace.shared.open(Updates.project)
                         close()
                     }
                 }

@@ -52,10 +52,17 @@ final class DevicePresence {
         DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(250), execute: work)
     }
 
-    deinit {
+    func stop() {
         pending?.cancel()
+        pending = nil
+        changed = nil
         if let source { CFRunLoopRemoveSource(CFRunLoopGetMain(), source, .commonModes) }
         iterators.forEach { IOObjectRelease($0) }
+        iterators.removeAll()
         if let port { IONotificationPortDestroy(port) }
+        port = nil
+        source = nil
     }
+
+    deinit { stop() }
 }

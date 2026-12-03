@@ -1,3 +1,4 @@
+import AppKit
 import CoreGraphics
 import CryptoKit
 import Foundation
@@ -48,6 +49,7 @@ struct BehaviorTests {
         try historyAndPins()
         deviceCards()
         deviceReadOperations()
+        await monitoringLifecycle()
         var retry = AutomaticUpdateRetry()
         precondition((0..<6).map { _ in retry.next(failed: true) } == [300, 600, 1200, 2400, 3600, 3600])
         precondition(retry.next(failed: false) == 21_600 && retry.next(failed: true) == 300)
@@ -100,11 +102,19 @@ struct BehaviorTests {
         precondition(secondary.contains(clamped) && clamped.maxY < secondaryTray.minY)
         precondition(clamped.height < PanelPlacement.preferredSize.height)
 
-        let win = Data(#"{"assets":[{"name":"WirelessDeviceBatteryMonitor-v3.2.0.exe"}],"body":""}"#.utf8)
-        precondition(Updates.evaluate(win, version: "3.0.0", key: nil) == .windows)
-        let listing = "<a href='/download/v3.4.0/WirelessDeviceBatteryMonitor-v3.4.0.exe'>"
-        precondition(Updates.publicListing(listing, version: "3.4.0") == .windows)
-        precondition(Updates.publicListing(listing + "<a href='package.dmg'>", version: "3.4.0") == .failed)
+        let win = Data(#"{"tag_name":"v3.2.0","assets":[{"name":"WirelessDeviceBatteryMonitor-v3.2.0.exe"}],"body":""}"#.utf8)
+        precondition(Updates.evaluate(win, version: "3.0.0", key: nil) == .noMacRelease)
+        let published = #"{"tag_name":"macos-v3.4.0","assets":[{"name":"Wireless-Device-Battery-Monitor-macOS-3.4.0-universal.dmg"},{"name":"SHA256SUMS"}]}"#
+        let mac = Data(published.utf8)
+        precondition(Updates.evaluate(mac, version: "3.2.0", key: nil) == .manualAvailable("3.4.0"))
+        precondition(Updates.evaluate(mac, version: "3.4.0", key: nil) == .current)
+        precondition(Updates.signedOffer(mac, version: "3.2.0", key: nil).package == nil)
+        precondition(Updates.signedOffer(mac, version: "3.4.0", key: nil, allowManual: false).status == .noMacRelease)
+        for invalid in [published.replacingOccurrences(of: "SHA256SUMS", with: "SHA256SUMS.txt"),
+                        published.replacingOccurrences(of: #"{"tag_name":"#, with: #"{"prerelease":true,"tag_name":"#)] {
+            precondition(Updates.evaluate(Data(invalid.utf8), version: "3.2.0", key: nil) == .noMacRelease)
+        }
+        precondition(Updates.latestRelease.absoluteString == "https://github.com/JuuWaii/Wireless-Device-Battery-Monitor/releases/latest")
         let originalURL = URL(string: "https://github.com/upstream/project/releases/latest")!
         precondition(UpdateTransport.routes(for: originalURL, mirrors: ["https://example.test/proxy"]).map(\.absoluteString) ==
             [originalURL.absoluteString, "https://example.test/proxy/" + originalURL.absoluteString])
@@ -133,8 +143,50 @@ struct BehaviorTests {
         let tampered = try release(manifest.replacingOccurrences(of: "14", with: "15"), signature)
         precondition(Updates.evaluate(tampered, version: "3.0.0", key: publicKey) == .invalid)
         precondition(Updates.signedOffer(tampered, version: "3.2.0", key: publicKey).currentNotes == nil)
+        let accepted = Updates.signedOffer(signed, version: "3.0.0", key: publicKey).package!
+        precondition(Updates.authenticatedPackage(accepted.proof!, key: publicKey) == accepted)
+        precondition(Updates.packageURL(accepted).path.contains("/releases/download/macos-v3.2.0/"))
 
         print("macOS behavior tests passed: selection, preferences, alert deduplication, signed release metadata")
+    }
+
+    @MainActor private static func monitoringLifecycle() async {
+        var state = MonitoringLifecycle()
+        precondition(state.runs && state.apply(.appActivated) == .none)
+        precondition(state.apply(.lock) == .suspend && !state.runs)
+        precondition(state.apply(.sleep) == .none && state.apply(.sessionInactive) == .none)
+        precondition(state.apply(.wake) == .none && state.apply(.screenWake) == .none)
+        precondition(state.apply(.unlock) == .none && !state.runs)
+        precondition(state.apply(.sessionActive) == .recover && state.runs)
+        precondition(state.apply(.lock) == .suspend && state.apply(.appActivated) == .recover)
+        precondition(state.apply(.sleep) == .suspend && state.apply(.wake) == .recover)
+        precondition(state.apply(.terminate) == .stop && !state.runs)
+        for event: MonitoringLifecycle.Event in [.wake, .unlock, .sessionActive, .screenWake, .appActivated] {
+            precondition(state.apply(event) == .none)
+        }
+
+        @MainActor final class ObservedSession {
+            var state = MonitoringLifecycle()
+            var events: [MonitoringLifecycle.Action] = []
+        }
+        let observed = ObservedSession()
+        let observer = MonitoringSessionEvents()
+        let workspace = NotificationCenter()
+        let lockSignals = NotificationCenter()
+        observer.start(workspace: workspace, distributed: lockSignals) { event in
+            observed.events.append(observed.state.apply(event))
+        }
+        observer.start(workspace: workspace, distributed: lockSignals) { _ in
+            preconditionFailure("must not register observers twice")
+        }
+        lockSignals.post(name: Notification.Name("com.apple.screenIsLocked"), object: nil)
+        workspace.post(name: NSWorkspace.willSleepNotification, object: nil)
+        workspace.post(name: NSWorkspace.didWakeNotification, object: nil)
+        lockSignals.post(name: Notification.Name("com.apple.screenIsUnlocked"), object: nil)
+        observer.stop()
+        workspace.post(name: NSWorkspace.screensDidWakeNotification, object: nil)
+        precondition(observed.events == [.suspend, .none, .none, .recover])
+        print("PASS session notifications suspend once, recover after all blockers clear and honor termination")
     }
 
     private static func promptedPreferences() throws {
@@ -495,6 +547,7 @@ struct BehaviorTests {
     private static func release(_ manifest: String, _ signature: String) throws -> Data {
         let envelope = try JSONSerialization.data(withJSONObject: ["manifest": manifest, "signature": signature])
         return try JSONSerialization.data(withJSONObject: [
+            "tag_name": "macos-v3.2.0",
             "assets": [["name": "WirelessDeviceBatteryMonitor-macOS-v3.2.0.zip"]],
             "body": "<!-- gpui-update-manifest\n" + String(decoding: envelope, as: UTF8.self) + "\n-->"
         ])

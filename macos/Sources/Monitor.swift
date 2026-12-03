@@ -20,6 +20,7 @@ final class Monitor: ObservableObject {
     @Published private(set) var downloadProgress: Double?
     @Published private(set) var notificationAccess = NotificationAccess.unknown
     @Published private(set) var launchAtLogin = false
+    @Published private(set) var loginNeedsApproval = false
     @Published private(set) var loginMessage: String?
     @Published private(set) var bluetoothCandidates: [DeviceSample] = []
     @Published private(set) var releaseNotes: ReleaseNotes?
@@ -44,7 +45,7 @@ final class Monitor: ObservableObject {
             if oldValue.discoveryOptions != preferences.discoveryOptions {
                 discoveryGeneration = UUID()
                 if oldValue.discoveryOptions.canProbe != preferences.discoveryOptions.canProbe {
-                    probePermission.setAllowed(preferences.discoveryOptions.canProbe)
+                    probePermission.setAllowed(preferences.discoveryOptions.canProbe && monitoringReadAllowed)
                     hidDevices.removeAll { $0.probeRoute != nil }
                     knownTargets.usb = knownTargets.usb.filter { CompatibilityProbeRoute(rawValue: $0.value.route) == nil }
                     batteryHistory.discardCompatibilityProbes()
@@ -65,7 +66,9 @@ final class Monitor: ObservableObject {
     private let bluetooth = BluetoothBattery()
     private let controllerSystem = ControllerSystemBattery()
     private let presence = DevicePresence()
+    private let sessionEvents = MonitoringSessionEvents()
     private let probePermission = ProbePermission()
+    private let monitoringPermission = ProbePermission()
     private let queue = DispatchQueue(label: "local.wdbm.devices", qos: .utility)
     private var timer: Timer?
     private var updateTimer: Timer?
@@ -73,8 +76,12 @@ final class Monitor: ObservableObject {
     private var updateIsAutomatic = false
     private var automaticRetry = AutomaticUpdateRetry()
     private var stagedUpdate: UpdateInstaller.Transaction?
-    private var wakeObserver: NSObjectProtocol?
     private var controllerObservers: [NSObjectProtocol] = []
+    private var lifecycle = MonitoringLifecycle()
+    private var monitoringStarted = false
+    private var monitoringReadAllowed = false
+    private var powerGeneration = UUID()
+    private var recoveryWork: DispatchWorkItem?
     private var alertLevels: [String: Int] = [:]
     private var pendingAlerts = Set<String>()
     private var sessionAlertLevels: [String: Int] = [:]
@@ -98,6 +105,7 @@ final class Monitor: ObservableObject {
         let id = UUID()
         let operation: DeviceReadOperation
         let generation: UUID
+        let powerGeneration: UUID
         let startedAt = Date()
         let baseline: Set<String>
         let targets: DeviceDiscovery.Targets?
@@ -166,12 +174,15 @@ final class Monitor: ObservableObject {
     }
 
     func start() {
+        guard !monitoringStarted, !lifecycle.terminated else { return }
+        monitoringStarted = true
         if isDemonstration {
             hidDevices = LaunchDemo.devices
             publishDevices()
             return
         }
         bluetooth.didUpdate = { [weak self] in self?.publishDevices() }
+        allowMonitoringReads()
         startTimer()
         scheduleUpdates()
         presence.start { [weak self] in
@@ -184,18 +195,77 @@ final class Monitor: ObservableObject {
         }
         refresh()
         refreshSystemSettings()
-        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
-            forName: NSWorkspace.didWakeNotification, object: nil, queue: .main
-        ) { [weak self] _ in
-            Task { @MainActor in
-                self?.refreshSystemSettings()
-                self?.devicePresenceChanged()
+        sessionEvents.start { [weak self] event in self?.handleLifecycle(event) }
+    }
+
+    func appActivated() {
+        refreshSystemSettings()
+        handleLifecycle(.appActivated)
+    }
+
+    func stop() {
+        handleLifecycle(.terminate)
+        discardStagedUpdate()
+    }
+
+    private func handleLifecycle(_ event: MonitoringLifecycle.Event) {
+        guard monitoringStarted, !isDemonstration else { return }
+        switch lifecycle.apply(event) {
+        case .none: break
+        case .suspend:
+            pauseMonitoring()
+            batteryHistory = BatteryHistory()
+            hidDevices = hidDevices.map { $0.withoutReading() }
+            systemControllers.removeAll()
+            publishDevices()
+        case .recover:
+            recoveryWork?.cancel()
+            let work = DispatchWorkItem { [weak self] in
+                guard let self, self.lifecycle.runs else { return }
+                self.recoveryWork = nil
+                self.allowMonitoringReads()
+                self.startTimer()
+                self.refreshSystemSettings()
+                self.refresh()
             }
+            recoveryWork = work
+            DispatchQueue.main.asyncAfter(deadline: .now() + .milliseconds(500), execute: work)
+        case .stop:
+            pauseMonitoring()
+            sessionEvents.stop()
+            presence.stop()
+            for observer in controllerObservers { NotificationCenter.default.removeObserver(observer) }
+            controllerObservers.removeAll()
+            updateTimer?.invalidate()
+            updateTask?.cancel()
+            feedbackExpiration?.cancel()
         }
+    }
+
+    private func allowMonitoringReads() {
+        guard !monitoringReadAllowed else { return }
+        monitoringReadAllowed = true
+        monitoringPermission.setAllowed(true)
+        probePermission.setAllowed(preferences.discoveryOptions.canProbe)
+        bluetooth.setSuspended(false)
+    }
+
+    private func pauseMonitoring() {
+        recoveryWork?.cancel()
+        recoveryWork = nil
+        timer?.invalidate()
+        timer = nil
+        deviceReads.cancelWaiting()
+        powerGeneration = UUID()
+        monitoringReadAllowed = false
+        monitoringPermission.setAllowed(false)
+        probePermission.setAllowed(false)
+        bluetooth.setSuspended(true)
     }
 
     private func startTimer() {
         timer?.invalidate()
+        guard lifecycle.runs, monitoringReadAllowed, recoveryWork == nil else { return }
         let seconds = Preferences.intervals.contains(preferences.interval) ? preferences.interval : 30
         timer = Timer.scheduledTimer(withTimeInterval: Double(seconds), repeats: true) { [weak self] _ in
             Task { @MainActor in self?.refresh() }
@@ -224,12 +294,17 @@ final class Monitor: ObservableObject {
             if operation == .scan { showFeedback(.scanned) }
             return
         }
+        guard lifecycle.runs else {
+            if operation.isManual && !lifecycle.terminated { showFeedback(.suspended) }
+            return
+        }
         deviceReads.enqueue(operation)
         startNextRead()
     }
 
     private func startNextRead() {
-        guard let operation = deviceReads.start() else { return }
+        guard lifecycle.runs, monitoringReadAllowed, recoveryWork == nil,
+              let operation = deviceReads.start() else { return }
         let targets = operation.isDiscovery ? nil : knownTargets
         let controllerIDs = operation.isDiscovery ? nil : Set(devices.map(\.id).filter(ControllerSystemBattery.isSessionIdentity))
         let bleIDs = rememberedBLE
@@ -239,11 +314,12 @@ final class Monitor: ObservableObject {
             startNextRead()
             return
         }
-        let job = ActiveRead(operation: operation, generation: discoveryGeneration,
+        let job = ActiveRead(operation: operation, generation: discoveryGeneration, powerGeneration: powerGeneration,
                              baseline: Set(devices.map(\.id)), targets: targets, controllers: controllerIDs,
                              rememberedBLE: bleIDs, ble: operation.isDiscovery ? DeviceReadTally() : nil)
         activeRead = job
         let options = preferences.discoveryOptions
+        let mayRead = monitoringPermission.makeCheck()
         let mayProbe = probePermission.makeCheck()
         scanning = true
         if deviceReadFeedback.map(\.isInProgress) ?? true {
@@ -263,7 +339,7 @@ final class Monitor: ObservableObject {
             }
         }
         queue.async { [weak self] in
-            let result = DeviceDiscovery.inspect(options: options, known: targets, mayProbe: mayProbe)
+            let result = DeviceDiscovery.inspect(options: options, known: targets, mayRead: mayRead, mayProbe: mayProbe)
             DispatchQueue.main.async {
                 guard let self, self.activeRead?.id == job.id else { return }
                 self.activeRead?.native = result
@@ -280,6 +356,10 @@ final class Monitor: ObservableObject {
             deviceReads.finish(job.operation)
             startNextRead()
             redraw?()
+        }
+        guard job.powerGeneration == powerGeneration, lifecycle.runs else {
+            if job.operation.isManual && !lifecycle.terminated { showFeedback(.suspended) }
+            return
         }
         guard job.generation == discoveryGeneration else {
             if job.operation.isManual { showFeedback(.settingsChanged) }
@@ -474,8 +554,9 @@ final class Monitor: ObservableObject {
 
     private func readLoginItemStatus() {
         let status = SMAppService.mainApp.status
-        launchAtLogin = status == .enabled || status == .requiresApproval
-        loginMessage = status == .requiresApproval ? "mac.approval" : nil
+        loginNeedsApproval = status == .requiresApproval
+        launchAtLogin = status == .enabled || loginNeedsApproval
+        loginMessage = nil
     }
 
     func openLoginSettings() {
@@ -571,7 +652,7 @@ final class Monitor: ObservableObject {
 
     private func beginAutomaticCheck() {
         guard preferences.autoUpdates else { return }
-        guard updateTask == nil, stagedUpdate == nil, updatePackage == nil || updateTeam == nil else {
+        guard updateTask == nil, stagedUpdate == nil, updatePackage == nil || !hasSignedUpdateConfiguration else {
             scheduleAutomaticCheck(failed: false)
             return
         }
@@ -612,7 +693,7 @@ final class Monitor: ObservableObject {
             updateTask = nil
             updateStatus = result.status
             if let notes = result.currentNotes, releaseNotes?.version != notes.version { recordReleaseNotes(notes) }
-            if automatic, let package = result.package, updateTeam != nil {
+            if automatic, let package = result.package, hasSignedUpdateConfiguration {
                 if defaults?.string(forKey: "last-update-attempt") == package.sha256.lowercased() {
                     updateStatus = .automaticPaused
                 } else {
@@ -645,8 +726,8 @@ final class Monitor: ObservableObject {
         if !Task.isCancelled { downloadProgress = fraction }
     }
 
-    private var updateTeam: String? { Bundle.main.object(forInfoDictionaryKey: "WDBMUpdateSigningTeam") as? String }
-    var canDownloadUpdate: Bool { updatePackage != nil && updateTeam != nil && updateTask == nil && stagedUpdate == nil }
+    var hasSignedUpdateConfiguration: Bool { UpdateInstaller.releasePolicy() != nil }
+    var canDownloadUpdate: Bool { updatePackage != nil && hasSignedUpdateConfiguration && updateTask == nil && stagedUpdate == nil }
     var canInstallUpdate: Bool { stagedUpdate != nil && updateTask == nil }
 
     func reportInstallFailure() {
@@ -694,7 +775,7 @@ final class Monitor: ObservableObject {
     }
 
     func downloadUpdate() {
-        guard canDownloadUpdate, let package = updatePackage, let team = updateTeam else { return }
+        guard canDownloadUpdate, let package = updatePackage, let policy = UpdateInstaller.releasePolicy() else { return }
         let bundle = Bundle.main.bundleURL
         let mirrors = updateMirrors
         updateStatus = .preparing
@@ -707,7 +788,7 @@ final class Monitor: ObservableObject {
                 defer { try? FileManager.default.removeItem(at: archive) }
                 try Task.checkCancellation()
                 let plan = try await Task.detached(priority: .utility) {
-                    try UpdateInstaller.prepare(archive, package: package, installed: bundle, policy: .release(team: team))
+                    try UpdateInstaller.prepare(archive, package: package, installed: bundle, policy: policy)
                 }.value
                 if Task.isCancelled {
                     try? FileManager.default.removeItem(at: plan.directory)
@@ -736,19 +817,30 @@ final class Monitor: ObservableObject {
     func installUpdate() {
         guard canInstallUpdate, let plan = stagedUpdate, let package = updatePackage,
               let executable = Bundle.main.executableURL else { return }
-        do {
-            try UpdateInstaller.startHelper(plan, executable: executable, pid: ProcessInfo.processInfo.processIdentifier)
-            defaults?.set(package.sha256.lowercased(), forKey: "last-update-attempt")
-            stagedUpdate = nil
-            NSApp.terminate(nil)
-        } catch {
-            let automatic = updateIsAutomatic
-            discardStagedUpdate()
-            updateIsAutomatic = false
-            updateStatus = .installFailed
-            if automatic {
-                updatePackage = nil
-                scheduleAutomaticCheck(failed: true)
+        let pid = ProcessInfo.processInfo.processIdentifier
+        updateStatus = .preparing
+        updateTask = Task {
+            do {
+                let helper = try await Task.detached(priority: .utility) {
+                    try UpdateInstaller.startHelper(plan, executable: executable, pid: pid)
+                }.value
+                guard !Task.isCancelled else { helper.cancel(); return }
+                try helper.commit()
+                defaults?.set(package.sha256.lowercased(), forKey: "last-update-attempt")
+                stagedUpdate = nil
+                updateTask = nil
+                NSApp.terminate(nil)
+            } catch {
+                guard !Task.isCancelled else { return }
+                let automatic = updateIsAutomatic
+                updateTask = nil
+                discardStagedUpdate()
+                updateIsAutomatic = false
+                updateStatus = .installFailed
+                if automatic {
+                    updatePackage = nil
+                    scheduleAutomaticCheck(failed: true)
+                }
             }
         }
     }

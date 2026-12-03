@@ -68,10 +68,15 @@ enum DeviceDiscovery {
 
     /// Enumerates connected external devices and reads allowlisted battery interfaces on the calling worker.
     static func inspect(options: DiscoveryOptions, rememberIdentityConflicts: Bool = true, known: Targets? = nil,
+                        mayRead: @escaping @Sendable () -> Bool = { true },
                         mayProbe: @escaping @Sendable () -> Bool = { false }) -> Result {
         scanLock.lock()
         defer { scanLock.unlock() }
 
+        guard mayRead() else {
+            return Result(devices: [], diagnostics: DiscoveryDiagnostics(options: options),
+                          controllerIndependentIDs: [], targets: known ?? Targets(), scanFailed: true)
+        }
         let interfaceInventory = registryServices("IOHIDDevice", ids: known?.interfaceIDs, transform: HIDInterface.init)
         let interfaces = interfaceInventory ?? []
         let usbInterfaces = Dictionary(grouping: interfaces.filter { $0.usbHostID != nil },
@@ -80,7 +85,7 @@ enum DeviceDiscovery {
         let logitechTargets = known?.usb.filter { $0.value.route == "hidpp" }.mapValues {
             LogitechUSB.Known(rows: $0.rows, secondaryWirelessPID: $0.secondaryWirelessPID)
         }
-        let logitech = LogitechUSB.readReceivers(known: logitechTargets)
+        let logitech = LogitechUSB.readReceivers(known: logitechTargets, mayRead: mayRead)
         var targets = known ?? Targets()
         var diagnostics = DiscoveryDiagnostics(options: options)
         let controllerIndependentIDs = Set(logitech.compactMap { row in
@@ -112,6 +117,7 @@ enum DeviceDiscovery {
             UserDefaults.standard.set(encoded, forKey: usbSerialCollisionPreference)
         }
         let usb = inventory.compactMap { host -> [DeviceSample]? in
+            guard mayRead() else { return nil }
             let id = host.id
             let prior = known?.usb[id]
             guard prior?.route != "hidpp" else { return nil }
@@ -185,6 +191,7 @@ enum DeviceDiscovery {
                 return logged(samples, route: "rog-hid")
             }
             for reader in vendorBatteryReaders where allows(reader.route) {
+                guard mayRead() else { return nil }
                 if let samples = reader.samples(device) { return logged(samples, route: reader.route) }
             }
 
@@ -251,7 +258,7 @@ enum DeviceDiscovery {
             }
             return nil
         }.flatMap { $0 }
-        let needsProfiles = known == nil || !targets.bluetooth.isEmpty || !targets.profileRows.isEmpty
+        let needsProfiles = mayRead() && (known == nil || !targets.bluetooth.isEmpty || !targets.profileRows.isEmpty)
         let profileSnapshot = needsProfiles ? BluetoothProfileReport.accessories() : []
         let profiles = profileSnapshot ?? []
         let profilesByAddress = Dictionary(uniqueKeysWithValues: profiles.map { ($0.addressID, $0) })
@@ -263,7 +270,7 @@ enum DeviceDiscovery {
         if !disputedProfiles.isEmpty { diagnostics.disputedBluetoothProfiles = disputedProfiles.count }
         var usedProfiles = Set<String>()
         let bluetooth = bluetoothInterfaces.compactMap { identity, group -> DeviceSample? in
-            guard let device = group.min(by: { $0.registryID < $1.registryID }) else { return nil }
+            guard mayRead(), let device = group.min(by: { $0.registryID < $1.registryID }) else { return nil }
             let id = "bt-" + device.identity
             guard known == nil || targets.bluetooth[id] != nil else { return nil }
             if known == nil { targets.bluetooth[id] = Set(group.map(\.registryID)) }

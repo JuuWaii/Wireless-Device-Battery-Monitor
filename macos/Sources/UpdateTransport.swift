@@ -3,7 +3,7 @@ import Darwin
 import Foundation
 
 enum UpdateTransport {
-    static let defaultMirrors = ["https://gh-proxy.org/"]
+    static let defaultMirrors: [String] = []
     static let metadataLimit = 1_048_576
     static let downloadLimit = 100_663_296
 
@@ -46,14 +46,16 @@ enum UpdateTransport {
         return URLSession(configuration: config, delegate: HTTPSDelegate(), delegateQueue: nil)
     }()
 
-    enum Failure: Error { case untrustedResponse, size, digest, cacheBusy }
+    enum Failure: Error { case untrustedResponse, size, digest, cacheBusy, notFound }
 
-    static func metadata(from url: URL, using transport: URLSession? = nil) async throws -> Data {
+    static func metadata(from url: URL, using transport: URLSession? = nil, requireFinalURL: Bool = false) async throws -> Data {
         var request = URLRequest(url: url, timeoutInterval: 6)
         request.setValue("application/vnd.github+json", forHTTPHeaderField: "Accept")
         request.setValue("no-cache", forHTTPHeaderField: "Cache-Control")
         let (bytes, response) = try await (transport ?? session).bytes(for: request)
         defer { bytes.task.cancel() }
+        if requireFinalURL && response.url != url { throw Failure.untrustedResponse }
+        if (response as? HTTPURLResponse)?.statusCode == 404 { throw Failure.notFound }
         try validate(response, limit: metadataLimit)
         var data = Data()
         for try await byte in bytes {

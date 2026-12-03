@@ -30,7 +30,12 @@ struct Application {
             }
             return
         case let .updateHealthCheck(version):
-            exit(UpdateInstaller.version(of: Bundle.main.bundleURL) == version ? EXIT_SUCCESS : EXIT_FAILURE)
+            let identifier = Bundle.main.bundleIdentifier == UpdateInstaller.fixtureIdentifier
+                ? UpdateInstaller.fixtureIdentifier : UpdateInstaller.identifier
+            exit(UpdateInstaller.version(of: Bundle.main.bundleURL, identifier: identifier) == version ? EXIT_SUCCESS : EXIT_FAILURE)
+        case let .updateLaunch(path) where Bundle.main.bundleIdentifier == UpdateInstaller.fixtureIdentifier:
+            _ = UpdateInstaller.acknowledgeLaunch(URL(fileURLWithPath: path), from: Bundle.main.bundleURL, policy: nil)
+            return
         case let .updateApply(path, pid):
             exit(UpdateInstaller.runHelper(ticket: URL(fileURLWithPath: path), oldPID: pid) ? EXIT_SUCCESS : EXIT_FAILURE)
         case .diagnostics(let options):

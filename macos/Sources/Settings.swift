@@ -76,7 +76,8 @@ struct SettingsPanel: View {
                 }
                 Toggle(model.t("mac.autostart"), isOn: Binding(get: { model.launchAtLogin }, set: model.updateLoginItem))
                 if let message = model.loginMessage { Text(model.t(message)).font(.caption).foregroundStyle(.secondary) }
-                if model.loginMessage == "mac.approval" {
+                if model.loginNeedsApproval {
+                    Text(model.t("mac.approval")).font(.caption).foregroundStyle(.secondary)
                     Button(model.t("mac.login_settings")) { model.openLoginSettings() }
                 }
             }
@@ -116,7 +117,8 @@ struct SettingsPanel: View {
                 }
             }
             section(model.t("action.check_update")) {
-                Toggle(model.t("settings.auto_update.title"), isOn: $model.preferences.autoUpdates)
+                Toggle(model.t(model.hasSignedUpdateConfiguration ? "settings.auto_update.title" : "mac.update.auto_check"),
+                       isOn: $model.preferences.autoUpdates)
                 Toggle(model.t("settings.release_notes_prompt.title"), isOn: $model.preferences.showReleaseNotes)
                 if model.releaseNotes != nil {
                     Button(model.t("mac.update.installed_notes")) { model.showInstalledNotes() }
@@ -124,7 +126,7 @@ struct SettingsPanel: View {
                 HStack {
                     Button(model.t("action.check_update")) { model.checkUpdates() }
                         .disabled(model.isDemonstration || model.updateStatus == .checking || model.updateStatus == .preparing)
-                    Link(model.t("mac.project"), destination: Updates.releases)
+                    Link(model.t("mac.project"), destination: Updates.latestRelease)
                     if model.canCancelUpdate {
                         Button(model.t("dialog.cancel")) { model.cancelUpdate() }
                     }
@@ -153,32 +155,38 @@ struct SettingsPanel: View {
                 } else if model.updatePackage != nil && !model.canCancelUpdate {
                     Text(model.t("mac.update.no_team")).foregroundStyle(.secondary).font(.caption)
                 }
-                DisclosureGroup(model.t("mac.update.mirrors"), isExpanded: $showUpdateMirrors) {
-                    TextEditor(text: $mirrorText)
-                        .font(.system(.caption, design: .monospaced))
-                        .frame(minHeight: 58)
-                        .accessibilityLabel(model.t("mac.update.mirrors"))
-                        .onChange(of: mirrorText) { _ in invalidMirrors = false }
-                    HStack {
-                        Button(model.t("dialog.save")) {
-                            invalidMirrors = !model.setUpdateMirrors(mirrorText)
-                            if !invalidMirrors { mirrorText = model.updateMirrors.joined(separator: "\n") }
+                if model.hasSignedUpdateConfiguration {
+                    DisclosureGroup(model.t("mac.update.mirrors"), isExpanded: $showUpdateMirrors) {
+                        TextEditor(text: $mirrorText)
+                            .font(.system(.caption, design: .monospaced))
+                            .frame(minHeight: 58)
+                            .accessibilityLabel(model.t("mac.update.mirrors"))
+                            .onChange(of: mirrorText) { _ in invalidMirrors = false }
+                        HStack {
+                            Button(model.t("dialog.save")) {
+                                invalidMirrors = !model.setUpdateMirrors(mirrorText)
+                                if !invalidMirrors { mirrorText = model.updateMirrors.joined(separator: "\n") }
+                            }
+                            Button(model.t("mac.update.default_mirror")) {
+                                model.preferences.updateMirrorsOverride = nil
+                                mirrorText = model.updateMirrors.joined(separator: "\n")
+                                invalidMirrors = false
+                            }
                         }
-                        Button(model.t("mac.update.default_mirror")) {
-                            model.preferences.updateMirrorsOverride = nil
-                            mirrorText = model.updateMirrors.joined(separator: "\n")
-                            invalidMirrors = false
+                        if invalidMirrors {
+                            Text(model.t("mac.update.invalid_mirrors")).foregroundStyle(.red).font(.caption)
                         }
-                    }
-                    if invalidMirrors {
-                        Text(model.t("mac.update.invalid_mirrors")).foregroundStyle(.red).font(.caption)
                     }
                 }
             }
             HStack {
-                Text("\(model.t("about.author")) · ZGMFX01A").font(.caption).foregroundStyle(.secondary)
+                VStack(alignment: .leading, spacing: 3) {
+                    Text("\(model.t("about.author")) · ZGMFX01A")
+                    Text(model.t("mac.maintainer"))
+                }
+                .font(.caption).foregroundStyle(.secondary)
                 Spacer()
-                Link(model.t("about.homepage"), destination: Updates.releases.deletingLastPathComponent())
+                Link(model.t("about.homepage"), destination: Updates.project)
             }
             Button(model.t("tray.quit")) { NSApp.terminate(nil) }
         }

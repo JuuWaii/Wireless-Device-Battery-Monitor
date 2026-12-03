@@ -31,6 +31,8 @@ struct DeviceReadQueue {
         precondition(active == operation)
         active = nil
     }
+
+    mutating func cancelWaiting() { waiting.removeAll() }
 }
 
 struct DeviceReadTally: Equatable, Sendable {
@@ -70,10 +72,10 @@ struct DeviceReadTally: Equatable, Sendable {
 }
 
 enum DeviceReadFeedback: Equatable {
-    case refreshing, scanning, refreshed, scanned, partial, refreshFailed, scanFailed, noTargets, limited, settingsChanged
+    case refreshing, scanning, refreshed, scanned, partial, refreshFailed, scanFailed, noTargets, limited, settingsChanged, suspended
 
     var isFailure: Bool {
-        [.partial, .refreshFailed, .scanFailed, .settingsChanged].contains(self)
+        [.partial, .refreshFailed, .scanFailed, .settingsChanged, .suspended].contains(self)
     }
 
     var isInProgress: Bool { self == .refreshing || self == .scanning }
@@ -90,6 +92,7 @@ enum DeviceReadFeedback: Equatable {
         case .noTargets: "mac.refresh.no_targets"
         case .limited: "mac.refresh.limited"
         case .settingsChanged: "mac.refresh.settings_changed"
+        case .suspended: "toast.suspended"
         }
     }
 }

@@ -66,8 +66,8 @@ enum LogitechUSB {
         let inputSize: Int?
     }
 
-    static func readReceivers(known: [UInt64: Known]? = nil) -> [ReceiverSample] {
-        if known?.isEmpty == true { return [] }
+    static func readReceivers(known: [UInt64: Known]? = nil, mayRead: () -> Bool = { true }) -> [ReceiverSample] {
+        if known?.isEmpty == true || !mayRead() { return [] }
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
         let matching = activeProducts.sorted().map { product -> CFDictionary in
             [kIOHIDVendorIDKey: vendor, kIOHIDProductIDKey: product, kIOHIDTransportKey: "USB"] as CFDictionary
@@ -77,8 +77,9 @@ enum LogitechUSB {
         let endpoints = Dictionary(grouping: interfaces.compactMap(candidate), by: \.hostID)
         return withExtendedLifetime(manager) {
             endpoints.flatMap { host, group -> [ReceiverSample] in
+                guard mayRead() else { return [] }
                 if let known, known[host] == nil { return [] }
-                return read(group, known: known?[host])
+                return read(group, known: known?[host], mayRead: mayRead)
             }
         }
     }
@@ -125,7 +126,7 @@ enum LogitechUSB {
         }
     }
 
-    private static func read(_ group: [Interface], known: Known?) -> [ReceiverSample] {
+    private static func read(_ group: [Interface], known: Known?, mayRead: () -> Bool) -> [ReceiverSample] {
         guard let receiver = group.first, let profile = ReceiverProfile(product: receiver.product) else { return [] }
         let address = receiver.location == 0 ? "registry-\(receiver.hostID)" : String(receiver.location, radix: 16)
         let identity = ReceiverIdentity(location: receiver.location, product: receiver.product,
@@ -139,7 +140,10 @@ enum LogitechUSB {
             let timeout: TimeInterval = profile.family != nil ? 6 : (receiver.product == 0xc545 ? 4 : 2)
             return try HIDPPTransport.withSession(listed: endpoint.handle, inputSize: inputSize, timeout: timeout) { transact in
                 samples(vendor: vendor, product: receiver.product, location: receiver.location, hostID: receiver.hostID,
-                        address: address, echo: UInt8.random(in: 1...255), known: known, transact: transact) ?? []
+                        address: address, echo: UInt8.random(in: 1...255), known: known) { command in
+                    guard mayRead() else { throw HIDPP.Failure.interface("toast.suspended") }
+                    return try transact(command)
+                } ?? []
             }
         } catch {
             return [receiverRow(identity: identity, profile: profile, detail: error.localizedDescription)]

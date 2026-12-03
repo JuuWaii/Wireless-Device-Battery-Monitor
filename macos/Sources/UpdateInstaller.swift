@@ -5,13 +5,27 @@ import Foundation
 
 enum UpdateInstaller {
     static let identifier = "local.wdbm.macos"
+    static let fixtureIdentifier = "local.wdbm.macos.update-fixture"
     private static let prefix = ".wdbm-update-"
     private static let executable = "Contents/MacOS/WirelessDeviceBatteryMonitor"
     private static let archiveLimit = 96 * 1024 * 1024
 
     enum SigningPolicy: Sendable {
-        case release(team: String)
-        case localFixture
+        case release(team: String, key: String)
+        case localFixture(key: String)
+
+        var identifier: String {
+            switch self {
+            case .release: UpdateInstaller.identifier
+            case .localFixture: UpdateInstaller.fixtureIdentifier
+            }
+        }
+
+        var key: String {
+            switch self {
+            case let .release(_, key), let .localFixture(key): key
+            }
+        }
     }
 
     enum Failure: Error {
@@ -21,9 +35,10 @@ enum UpdateInstaller {
     struct Transaction: Codable, Sendable {
         let directory: URL
         let installed: URL
-        let version: String
-        let notes: ReleaseNotes?
+        let package: UpdatePackage
 
+        var version: String { package.version }
+        var archive: URL { directory.appendingPathComponent("verified.zip") }
         var candidate: URL { directory.appendingPathComponent("Payload.app") }
         var ticket: URL { directory.appendingPathComponent("transaction.json") }
         var receipt: URL { directory.appendingPathComponent("launched") }
@@ -48,28 +63,16 @@ enum UpdateInstaller {
     static func prepare(_ archive: URL, package: UpdatePackage, installed: URL, policy: SigningPolicy) throws -> Transaction {
         let installed = installed.resolvingSymlinksInPath()
         let manager = FileManager.default
-        guard let version = version(of: installed), isNewer(package.version, than: version),
+        guard let version = version(of: installed, identifier: policy.identifier), isNewer(package.version, than: version),
               manager.isWritableFile(atPath: installed.deletingLastPathComponent().path) else { throw Failure.location }
-        if case .release = policy { try validate(installed, version: version, policy: policy) }
-        let size = try archive.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
-        guard size.isRegularFile == true, let fileSize = size.fileSize, fileSize > 0, fileSize <= archiveLimit,
-              UInt64(fileSize) == package.size, package.target == "universal-apple-darwin" else { throw Failure.metadata }
-        let data = try Data(contentsOf: archive)
-        guard UInt64(data.count) == package.size else { throw Failure.metadata }
-        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
-        guard digest.caseInsensitiveCompare(package.sha256) == .orderedSame else { throw Failure.archive }
-        let root = try ZIPContents.bundleName(in: data)
+        try validate(installed, version: version, policy: policy)
+        let data = try verifiedArchive(archive, package: package, policy: policy)
         let directory = installed.deletingLastPathComponent().appendingPathComponent(prefix + UUID().uuidString)
-        let transaction = Transaction(directory: directory, installed: installed, version: package.version, notes: package.releaseNotes)
+        let transaction = Transaction(directory: directory, installed: installed, package: package)
         try manager.createDirectory(at: directory, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
         do {
-            let safeCopy = directory.appendingPathComponent("verified.zip")
-            try data.write(to: safeCopy, options: .atomic)
-            let extraction = directory.appendingPathComponent("unpacked")
-            guard run("/usr/bin/ditto", ["-x", "-k", safeCopy.path, extraction.path]) else { throw Failure.archive }
-            let source = extraction.appendingPathComponent(root)
-            try manager.moveItem(at: source, to: transaction.candidate)
-            try validate(transaction.candidate, version: package.version, policy: policy)
+            try data.write(to: transaction.archive, options: .atomic)
+            try extractCandidate(data, transaction: transaction, policy: policy)
             try JSONEncoder().encode(transaction).write(to: transaction.ticket, options: .atomic)
             return transaction
         } catch {
@@ -78,15 +81,51 @@ enum UpdateInstaller {
         }
     }
 
-    static func apply(_ transaction: Transaction, policy: SigningPolicy, launch: (URL, URL) -> Bool) throws {
+    private static func verifiedArchive(_ archive: URL, package: UpdatePackage, policy: SigningPolicy) throws -> Data {
+        guard let proof = package.proof, Updates.authenticatedPackage(proof, key: policy.key) == package else {
+            throw Failure.metadata
+        }
+        let size = try archive.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey])
+        guard size.isRegularFile == true, let fileSize = size.fileSize, fileSize > 0, fileSize <= archiveLimit,
+              UInt64(fileSize) == package.size, package.target == "universal-apple-darwin" else { throw Failure.metadata }
+        let data = try Data(contentsOf: archive)
+        guard UInt64(data.count) == package.size else { throw Failure.metadata }
+        let digest = SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
+        guard digest.caseInsensitiveCompare(package.sha256) == .orderedSame else { throw Failure.archive }
+        return data
+    }
+
+    private static func extractCandidate(_ data: Data, transaction: Transaction, policy: SigningPolicy) throws {
+        let root = try ZIPContents.bundleName(in: data)
+        let manager = FileManager.default
+        let scratch = transaction.directory.appendingPathComponent(UUID().uuidString)
+        try manager.createDirectory(at: scratch, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+        defer { try? manager.removeItem(at: scratch) }
+        let safeCopy = scratch.appendingPathComponent("payload.zip")
+        try data.write(to: safeCopy, options: .atomic)
+        let extraction = scratch.appendingPathComponent("unpacked")
+        guard run("/usr/bin/ditto", ["-x", "-k", safeCopy.path, extraction.path]) else { throw Failure.archive }
+        let source = extraction.appendingPathComponent(root)
+        try validate(source, version: transaction.version, policy: policy)
+        if manager.fileExists(atPath: transaction.candidate.path) {
+            try manager.removeItem(at: transaction.candidate)
+        }
+        try manager.moveItem(at: source, to: transaction.candidate)
+    }
+
+    static func apply(_ transaction: Transaction, policy: SigningPolicy, beforeSwap: () -> Bool = { true },
+                      launch: (URL, URL) -> Bool) throws {
         guard isTransactionLocation(transaction) else { throw Failure.location }
         let lock = try acquireLock(near: transaction.installed)
         defer { close(lock) }
-        guard let old = version(of: transaction.installed),
+        guard let old = version(of: transaction.installed, identifier: policy.identifier),
               isNewer(transaction.version, than: old) else { throw Failure.location }
-        try validate(transaction.candidate, version: transaction.version, policy: policy)
+        try validate(transaction.installed, version: old, policy: policy)
+        let data = try verifiedArchive(transaction.archive, package: transaction.package, policy: policy)
+        try extractCandidate(data, transaction: transaction, policy: policy)
         guard run(transaction.candidate.appendingPathComponent(executable).path,
                   ["--update-health-check", transaction.version], timeout: 8) else { throw Failure.health }
+        guard beforeSwap() else { throw Failure.process }
         try swap(transaction.candidate, transaction.installed)
         if !launch(transaction.installed, transaction.receipt) {
             do { try swap(transaction.candidate, transaction.installed) }
@@ -96,13 +135,14 @@ enum UpdateInstaller {
         try? FileManager.default.removeItem(at: transaction.directory)
     }
 
-    static func launch(_ app: URL, receipt: URL, after seconds: TimeInterval = 12) -> Bool {
+    static func launch(_ app: URL, receipt: URL, identifier: String = UpdateInstaller.identifier, after seconds: TimeInterval = 12) -> Bool {
         let existing = Set(NSRunningApplication.runningApplications(withBundleIdentifier: identifier).map(\.processIdentifier))
         try? FileManager.default.removeItem(at: receipt)
         guard run("/usr/bin/open", ["-n", app.path, "--args", "--update-launch", receipt.path]) else { return false }
         let deadline = Date().addingTimeInterval(seconds)
         while Date() < deadline {
-            if let result = try? String(contentsOf: receipt, encoding: .utf8), result == version(of: app) { return true }
+            if let result = try? String(contentsOf: receipt, encoding: .utf8),
+               result == version(of: app, identifier: identifier) { return true }
             Thread.sleep(forTimeInterval: 0.1)
         }
         for running in NSRunningApplication.runningApplications(withBundleIdentifier: identifier)
@@ -112,37 +152,97 @@ enum UpdateInstaller {
         return false
     }
 
-    static func acknowledgeLaunch(_ file: URL, from app: URL) -> ReleaseNotes? {
+    static func acknowledgeLaunch(_ file: URL, from app: URL, policy: SigningPolicy?) -> ReleaseNotes? {
+        let bundleIdentifier = policy?.identifier ?? fixtureIdentifier
         let directory = file.deletingLastPathComponent()
         guard file.lastPathComponent == "launched", directory.lastPathComponent.hasPrefix(prefix),
               directory.deletingLastPathComponent().resolvingSymlinksInPath().path == app.deletingLastPathComponent().resolvingSymlinksInPath().path,
               let receipt = try? Data(contentsOf: directory.appendingPathComponent("transaction.json")),
               let plan = try? JSONDecoder().decode(Transaction.self, from: receipt), isTransactionLocation(plan),
-              plan.installed.resolvingSymlinksInPath().path == app.resolvingSymlinksInPath().path, version(of: app) == plan.version else { return nil }
+              plan.installed.resolvingSymlinksInPath().path == app.resolvingSymlinksInPath().path,
+              version(of: app, identifier: bundleIdentifier) == plan.version else { return nil }
+        if let policy {
+            guard let proof = plan.package.proof, Updates.authenticatedPackage(proof, key: policy.key) == plan.package
+            else { return nil }
+        }
         do { try Data(plan.version.utf8).write(to: file, options: .atomic) } catch { return nil }
-        return plan.notes
+        return policy == nil ? nil : plan.package.releaseNotes
     }
 
-    static func startHelper(_ plan: Transaction, executable: URL, pid: pid_t) throws {
+    struct PreparedHelper: @unchecked Sendable {
+        fileprivate let process: Process
+        fileprivate let input: FileHandle
+
+        func commit() throws {
+            defer { try? input.close() }
+            try input.write(contentsOf: Data([1]))
+        }
+
+        func cancel() {
+            try? input.close()
+            if process.isRunning { process.terminate() }
+        }
+    }
+
+    static func startHelper(_ plan: Transaction, executable: URL, pid: pid_t) throws -> PreparedHelper {
         let process = Process()
+        let input = Pipe()
+        guard fcntl(input.fileHandleForWriting.fileDescriptor, F_SETNOSIGPIPE, 1) == 0 else { throw Failure.process }
+        let output = Pipe()
+        let ready = DispatchSemaphore(value: 0)
+        let reader = output.fileHandleForReading
+        let response = ReadyResponse()
+        reader.readabilityHandler = { handle in
+            response.record(handle.availableData)
+            ready.signal()
+        }
+        defer { reader.readabilityHandler = nil }
         process.executableURL = executable
         process.arguments = ["--update-apply", plan.ticket.path, String(pid)]
-        process.standardOutput = FileHandle.nullDevice
+        process.standardInput = input
+        process.standardOutput = output
         process.standardError = FileHandle.nullDevice
         try process.run()
+        let helper = PreparedHelper(process: process, input: input.fileHandleForWriting)
+        guard ready.wait(timeout: .now() + 20) == .success, response.isReady, process.isRunning else {
+            helper.cancel()
+            throw Failure.process
+        }
+        return helper
+    }
+
+    private final class ReadyResponse: @unchecked Sendable {
+        private let lock = NSLock()
+        private var ready = false
+        func record(_ data: Data) { lock.withLock { ready = ready || data == Data([1]) } }
+        var isReady: Bool { lock.withLock { ready } }
+    }
+
+    static func releasePolicy(in bundle: Bundle = .main) -> SigningPolicy? {
+        guard let team = bundle.object(forInfoDictionaryKey: "WDBMUpdateSigningTeam") as? String,
+              let key = bundle.object(forInfoDictionaryKey: "WDBMUpdatePublicKey") as? String else { return nil }
+        return .release(team: team, key: key)
     }
 
     static func runHelper(ticket: URL, oldPID: pid_t) -> Bool {
-        guard oldPID > 1, let data = try? Data(contentsOf: ticket), let plan = try? JSONDecoder().decode(Transaction.self, from: data),
+        guard oldPID > 1, oldPID == getppid(),
+              let data = try? Data(contentsOf: ticket), let plan = try? JSONDecoder().decode(Transaction.self, from: data),
               plan.ticket.resolvingSymlinksInPath().path == ticket.resolvingSymlinksInPath().path, isTransactionLocation(plan),
               Bundle.main.bundleURL.resolvingSymlinksInPath().path == plan.installed.path,
-              let team = Bundle.main.object(forInfoDictionaryKey: "WDBMUpdateSigningTeam") as? String else { return false }
-        guard waitForExit(oldPID) else { return false }
+              let policy = releasePolicy() else { return false }
+        var parentExited = false
         do {
-            try apply(plan, policy: .release(team: team), launch: { launch($0, receipt: $1) })
+            try apply(plan, policy: policy, beforeSwap: {
+                do {
+                    try FileHandle.standardOutput.write(contentsOf: Data([1]))
+                    guard try FileHandle.standardInput.read(upToCount: 1) == Data([1]) else { return false }
+                } catch { return false }
+                parentExited = waitForExit(oldPID)
+                return parentExited
+            }, launch: { launch($0, receipt: $1) })
             return true
         } catch {
-            if version(of: plan.installed) != plan.version {
+            if parentExited && version(of: plan.installed) != plan.version {
                 try? FileManager.default.removeItem(at: plan.directory)
                 _ = run("/usr/bin/open", ["-n", plan.installed.path, "--args", "--update-failed"])
             }
@@ -157,7 +257,7 @@ enum UpdateInstaller {
         return kill(pid, 0) != 0 && errno == ESRCH
     }
 
-    static func version(of bundle: URL) -> String? {
+    static func version(of bundle: URL, identifier: String = UpdateInstaller.identifier) -> String? {
         guard let data = try? Data(contentsOf: bundle.appendingPathComponent("Contents/Info.plist")),
               let info = try? PropertyListSerialization.propertyList(from: data, options: [], format: nil) as? [String: Any],
               info["CFBundleIdentifier"] as? String == identifier else { return nil }
@@ -165,9 +265,9 @@ enum UpdateInstaller {
     }
 
     private static func validate(_ bundle: URL, version expected: String, policy: SigningPolicy) throws {
-        guard version(of: bundle) == expected else { throw Failure.metadata }
+        guard version(of: bundle, identifier: policy.identifier) == expected else { throw Failure.metadata }
         var args = ["--verify", "--strict", "--deep"]
-        if case let .release(team) = policy {
+        if case let .release(team, _) = policy {
             guard team.range(of: #"^[A-Z0-9]{10}$"#, options: .regularExpression) != nil else { throw Failure.signature }
             args += ["-R", "=identifier \"\(identifier)\" and anchor apple generic and certificate leaf[subject.OU] = \"\(team)\""]
         }

@@ -8,7 +8,11 @@ test -d "$baseline" || { echo 'Build the macOS app first or provide a local .app
 
 ditto "$baseline" "$scratch/Installed.app"
 ditto "$baseline" "$scratch/Incoming.app"
+for app in "$scratch/Installed.app" "$scratch/Incoming.app"; do
+    plutil -replace CFBundleIdentifier -string local.wdbm.macos.update-fixture "$app/Contents/Info.plist"
+done
 plutil -replace CFBundleShortVersionString -string 99.0.0 "$scratch/Incoming.app/Contents/Info.plist"
+codesign --force --sign - --timestamp=none "$scratch/Installed.app"
 codesign --force --sign - --timestamp=none "$scratch/Incoming.app"
 ditto -c -k --keepParent "$scratch/Incoming.app" "$scratch/incoming.zip"
 

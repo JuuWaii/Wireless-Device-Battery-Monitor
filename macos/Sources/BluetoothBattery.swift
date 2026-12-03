@@ -40,6 +40,7 @@ final class BluetoothBattery: NSObject, CBCentralManagerDelegate, CBPeripheralDe
         let completion: (DeviceReadTally) -> Void
     }
     private var knownRead: KnownRead?
+    private var suspended = false
     private let clock = ContinuousClock()
     private lazy var epoch = clock.now
     var didUpdate: (() -> Void)?
@@ -72,6 +73,7 @@ final class BluetoothBattery: NSObject, CBCentralManagerDelegate, CBPeripheralDe
 
     func refresh(remembered: Set<String>, allowPrompt: Bool = false, enumerate: Bool = false) {
         tracked = remembered.filter { !BASRows.isComponent($0) }
+        guard !suspended else { return }
         if central == nil, allowPrompt || (authorized && (enumerate || !tracked.isEmpty)) {
             central = CBCentralManager(delegate: self, queue: .main,
                                        options: [CBCentralManagerOptionShowPowerAlertKey: false])
@@ -106,7 +108,7 @@ final class BluetoothBattery: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     func refreshKnown(_ remembered: Set<String>, completion: @escaping (DeviceReadTally) -> Void) {
         let identifiers = Set(remembered.compactMap { UUID(uuidString: String($0.dropFirst(4))) })
         guard !identifiers.isEmpty else { completion(.init()); return }
-        guard knownRead == nil, authorized, central?.state == .poweredOn else {
+        guard !suspended, knownRead == nil, authorized, central?.state == .poweredOn else {
             completion(.init(failed: identifiers.count))
             return
         }
@@ -126,6 +128,15 @@ final class BluetoothBattery: NSObject, CBCentralManagerDelegate, CBPeripheralDe
                 finishKnown(id, .init(failed: current.failed, limited: current.read))
             }
         }
+    }
+
+    func setSuspended(_ suspended: Bool) {
+        guard self.suspended != suspended else { return }
+        self.suspended = suspended
+        guard suspended else { return }
+        for session in Array(sessions.values) { retire(session) }
+        connected.removeAll()
+        publish()
     }
 
     private func finishKnown(_ id: UUID, _ tally: DeviceReadTally) {
@@ -256,7 +267,7 @@ final class BluetoothBattery: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     }
 
     private func session(for peripheral: CBPeripheral) -> Connection? {
-        guard authorized, central?.state == .poweredOn, tracked.contains(BASRows.parentID(peripheral.identifier)),
+        guard !suspended, authorized, central?.state == .poweredOn, tracked.contains(BASRows.parentID(peripheral.identifier)),
               connected[peripheral.identifier] === peripheral,
               let result = sessions[peripheral.identifier], result.peripheral === peripheral else { return nil }
         return result

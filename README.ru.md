@@ -1,3 +1,5 @@
+[Ветка macOS](README.md)
+
 <div align="center">
 
 <img src="assets/logo.png" width="96" height="96" alt="Wireless Device Battery Monitor" />
@@ -19,7 +21,7 @@
 [![Rust](https://img.shields.io/badge/Rust-1.85%2B-DEA584?style=flat-square&logo=rust&logoColor=white)](https://www.rust-lang.org/)
 [![GUI Framework](https://img.shields.io/badge/GUI-GPUI%20(Direct3D)-black?style=flat-square&logo=windows&logoColor=white)](https://github.com/zed-industries/zed)
 
-[简体中文](README.md) | [English](README.en.md) | **Русский**
+[简体中文](README.windows.md) | [English](README.en.md) | **Русский**
 
 <br/>
 

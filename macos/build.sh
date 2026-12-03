@@ -9,7 +9,15 @@ revision=$(git rev-parse HEAD)
 if [[ -n "$(git status --porcelain)" ]]; then revision="$revision-dirty"; fi
 mkdir -p "$(dirname "$output")"
 stage=$(mktemp -d "$(dirname "$output")/.wdbm-build.XXXXXXXX")
-trap 'rm -rf "$stage"' EXIT
+published=0
+cleanup() {
+    if [[ "$published" == 0 && -d "$stage/previous.app" ]]; then
+        printf 'Previous app retained at %s\n' "$stage/previous.app" >&2
+    else
+        rm -rf "$stage"
+    fi
+}
+trap cleanup EXIT
 app="$stage/$(basename "$output")"
 resources="$app/Contents/Resources"
 executable="$app/Contents/MacOS/WirelessDeviceBatteryMonitor"
@@ -50,4 +58,5 @@ if ! mv "$app" "$output"; then
     if [[ -d "$stage/previous.app" ]]; then mv "$stage/previous.app" "$output"; fi
     exit 1
 fi
+published=1
 printf '%s\n%s\n' "$output" "$revision"

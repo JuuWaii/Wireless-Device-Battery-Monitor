@@ -67,13 +67,14 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNo
             readExerciseCommands()
         }
         if updateFailed { model.reportInstallFailure() }
-        if let launchReceipt, let notes = UpdateInstaller.acknowledgeLaunch(launchReceipt, from: Bundle.main.bundleURL) {
+        if let launchReceipt, let policy = UpdateInstaller.releasePolicy(),
+           let notes = UpdateInstaller.acknowledgeLaunch(launchReceipt, from: Bundle.main.bundleURL, policy: policy) {
             model.recordReleaseNotes(notes)
         }
     }
 
-    func applicationDidBecomeActive(_ notification: Notification) { model.refreshSystemSettings() }
-    func applicationWillTerminate(_ notification: Notification) { model.discardStagedUpdate() }
+    func applicationDidBecomeActive(_ notification: Notification) { model.appActivated() }
+    func applicationWillTerminate(_ notification: Notification) { model.stop() }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,
                                             withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void) {

@@ -80,15 +80,19 @@ enum DiscoveryReadingReplay {
 
     private static func knownRefreshWithoutDiscovery() {
         let options = DiscoveryOptions(mode: .compatible, includeUnknown: true, activeProbe: true)
-        let empty = DeviceDiscovery.inspect(options: options, rememberIdentityConflicts: false, known: .init()) {
+        let suspended = DeviceDiscovery.inspect(options: options, rememberIdentityConflicts: false, mayRead: { false }, mayProbe: {
+            preconditionFailure("A revoked monitoring generation must not probe")
+        })
+        precondition(suspended.scanFailed && suspended.devices.isEmpty && suspended.diagnostics.entries.isEmpty)
+        let empty = DeviceDiscovery.inspect(options: options, rememberIdentityConflicts: false, known: .init(), mayProbe: {
             preconditionFailure("An empty refresh attempted compatibility detection")
-        }
+        })
         precondition(empty.devices.isEmpty && empty.diagnostics.entries.isEmpty && !empty.scanFailed)
         var missing = DeviceDiscovery.Targets()
         missing.usb[UInt64.max] = .init(interfaces: [UInt64.max - 1], route: "aula-hfd-status32", rows: ["lost-usb"])
-        let detached = DeviceDiscovery.inspect(options: options, rememberIdentityConflicts: false, known: missing) {
+        let detached = DeviceDiscovery.inspect(options: options, rememberIdentityConflicts: false, known: missing, mayProbe: {
             preconditionFailure("A detached endpoint must not trigger discovery")
-        }
+        })
         precondition(detached.devices.isEmpty && detached.targets.rowIDs == ["lost-usb"] && !detached.scanFailed)
         print("PASS scoped USB refresh skips all new endpoints for empty or detached inventory")
     }
