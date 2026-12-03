@@ -114,7 +114,13 @@ struct BehaviorTests {
                         published.replacingOccurrences(of: #"{"tag_name":"#, with: #"{"prerelease":true,"tag_name":"#)] {
             precondition(Updates.evaluate(Data(invalid.utf8), version: "3.2.0", key: nil) == .noMacRelease)
         }
-        precondition(Updates.latestRelease.absoluteString == "https://github.com/JuuWaii/Wireless-Device-Battery-Monitor/releases/latest")
+        let history = Data(("["
+            + published.replacingOccurrences(of: "macos-v3.4.0", with: "macos-v9.0.0")
+            + "," + String(decoding: win, as: UTF8.self) + "," + published + "]").utf8)
+        let latestMac = Updates.channelOffer(history, version: "3.2.0", key: nil)
+        precondition(latestMac.status == .manualAvailable("3.4.0") && latestMac.package == nil)
+        precondition(Updates.releasePage(for: latestMac.status).absoluteString ==
+            "https://github.com/JuuWaii/Wireless-Device-Battery-Monitor/releases/tag/macos-v3.4.0")
         let originalURL = URL(string: "https://github.com/upstream/project/releases/latest")!
         precondition(UpdateTransport.routes(for: originalURL, mirrors: ["https://example.test/proxy"]).map(\.absoluteString) ==
             [originalURL.absoluteString, "https://example.test/proxy/" + originalURL.absoluteString])
@@ -152,16 +158,20 @@ struct BehaviorTests {
 
     @MainActor private static func monitoringLifecycle() async {
         var state = MonitoringLifecycle()
-        precondition(state.runs && state.apply(.appActivated) == .none)
-        precondition(state.apply(.lock) == .suspend && !state.runs)
+        precondition(state.runs && state.hasCurrentInventory)
+        precondition(state.apply(.lock) == .suspend && !state.runs && !state.hasCurrentInventory)
         precondition(state.apply(.sleep) == .none && state.apply(.sessionInactive) == .none)
         precondition(state.apply(.wake) == .none && state.apply(.screenWake) == .none)
         precondition(state.apply(.unlock) == .none && !state.runs)
         precondition(state.apply(.sessionActive) == .recover && state.runs)
-        precondition(state.apply(.lock) == .suspend && state.apply(.appActivated) == .recover)
+        precondition(!state.hasCurrentInventory)
+        state.confirmedInventory()
+        precondition(state.hasCurrentInventory)
+        precondition(state.apply(.lock) == .suspend && state.apply(.screenWake) == .none)
+        precondition(state.apply(.unlock) == .recover)
         precondition(state.apply(.sleep) == .suspend && state.apply(.wake) == .recover)
         precondition(state.apply(.terminate) == .stop && !state.runs)
-        for event: MonitoringLifecycle.Event in [.wake, .unlock, .sessionActive, .screenWake, .appActivated] {
+        for event: MonitoringLifecycle.Event in [.wake, .unlock, .sessionActive, .screenWake] {
             precondition(state.apply(event) == .none)
         }
 

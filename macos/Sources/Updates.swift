@@ -86,8 +86,7 @@ struct ReleaseNotes: Codable, Sendable {
 enum Updates {
     static let project = URL(string: "https://github.com/JuuWaii/Wireless-Device-Battery-Monitor")!
     static let releases = project.appendingPathComponent("releases")
-    static let latestRelease = releases.appendingPathComponent("latest")
-    private static let latest = URL(string: "https://api.github.com/repos/JuuWaii/Wireless-Device-Battery-Monitor/releases/latest")!
+    private static let releaseIndex = URL(string: "https://api.github.com/repos/JuuWaii/Wireless-Device-Battery-Monitor/releases?per_page=100")!
 
     private struct Release: Decodable {
         struct Asset: Decodable { let name: String }
@@ -112,16 +111,16 @@ enum Updates {
         let version = Bundle.main.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String ?? "0.0.0"
         let key = Bundle.main.object(forInfoDictionaryKey: "WDBMUpdatePublicKey") as? String
         var diagnostic = UpdateStatus.failed
-        for route in UpdateTransport.routes(for: latest, mirrors: key == nil ? [] : mirrors) {
+        for route in UpdateTransport.routes(for: releaseIndex, mirrors: key == nil ? [] : mirrors) {
             if Task.isCancelled { return (.cancelled, nil, nil) }
-            let primary = route == latest
+            let primary = route == releaseIndex
             let data: Data
             do {
                 data = try await UpdateTransport.metadata(from: route, requireFinalURL: primary)
             } catch UpdateTransport.Failure.notFound where primary {
                 return (.noMacRelease, nil, nil)
             } catch { continue }
-            let offer = signedOffer(data, version: version, key: key, allowManual: primary)
+            let offer = channelOffer(data, version: version, key: key, allowManual: primary)
             if primary {
                 diagnostic = offer.status
                 if offer.status != .invalid && offer.status != .failed { return offer }
@@ -142,6 +141,27 @@ enum Updates {
             .appendingPathComponent("WirelessDeviceBatteryMonitor-macOS-v\(package.version).zip")
     }
 
+    static func releasePage(for status: UpdateStatus) -> URL {
+        if case .manualAvailable(let version) = status, stableVersion(version) != nil {
+            return releases.appendingPathComponent("tag").appendingPathComponent("macos-v\(version)")
+        }
+        return releases
+    }
+
+    static func channelOffer(_ data: Data, version: String, key: String?, allowManual: Bool = true) -> Offer {
+        guard data.count <= 1_048_576, let releases = try? JSONDecoder().decode([Release].self, from: data)
+        else { return (.failed, nil, nil) }
+        let stable = releases.compactMap { release -> (Release, [UInt64])? in
+            guard let tag = release.version, let parts = stableVersion(tag) else { return nil }
+            return (release, parts)
+        }.sorted { $1.1.lexicographicallyPrecedes($0.1) }
+        for (release, _) in stable {
+            let offer = signedOffer(release, version: version, key: key, allowManual: allowManual)
+            if offer.status != .noMacRelease { return offer }
+        }
+        return (.noMacRelease, nil, nil)
+    }
+
     static func evaluate(_ data: Data, version: String, key: String?) -> UpdateStatus {
         signedOffer(data, version: version, key: key).status
     }
@@ -150,6 +170,10 @@ enum Updates {
         guard data.count <= 1_048_576, let release = try? JSONDecoder().decode(Release.self, from: data) else {
             return (.failed, nil, nil)
         }
+        return signedOffer(release, version: version, key: key, allowManual: allowManual)
+    }
+
+    private static func signedOffer(_ release: Release, version: String, key: String?, allowManual: Bool) -> Offer {
         guard let tagVersion = release.version, let next = stableVersion(tagVersion), let current = stableVersion(version)
         else { return (.noMacRelease, nil, nil) }
         let names = Set(release.assets.map(\.name))

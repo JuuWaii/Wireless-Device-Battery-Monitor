@@ -126,7 +126,7 @@ struct SettingsPanel: View {
                 HStack {
                     Button(model.t("action.check_update")) { model.checkUpdates() }
                         .disabled(model.isDemonstration || model.updateStatus == .checking || model.updateStatus == .preparing)
-                    Link(model.t("mac.project"), destination: Updates.latestRelease)
+                    Link(model.t("mac.project"), destination: Updates.releasePage(for: model.updateStatus))
                     if model.canCancelUpdate {
                         Button(model.t("dialog.cancel")) { model.cancelUpdate() }
                     }

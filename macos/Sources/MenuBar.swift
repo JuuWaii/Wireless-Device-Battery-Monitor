@@ -40,6 +40,8 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNo
         super.init()
     }
 
+    func applicationWillFinishLaunching(_ notification: Notification) { model.observeSessionEvents() }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         if !model.isDemonstration { UNUserNotificationCenter.current().delegate = self }
         panel.title = model.t("app.header_title")
@@ -73,7 +75,7 @@ final class MenuBar: NSObject, NSApplicationDelegate, NSWindowDelegate, UNUserNo
         }
     }
 
-    func applicationDidBecomeActive(_ notification: Notification) { model.appActivated() }
+    func applicationDidBecomeActive(_ notification: Notification) { model.refreshSystemSettings() }
     func applicationWillTerminate(_ notification: Notification) { model.stop() }
 
     nonisolated func userNotificationCenter(_ center: UNUserNotificationCenter, willPresent notification: UNNotification,

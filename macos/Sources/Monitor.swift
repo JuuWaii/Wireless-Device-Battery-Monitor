@@ -82,6 +82,7 @@ final class Monitor: ObservableObject {
     private var monitoringReadAllowed = false
     private var powerGeneration = UUID()
     private var recoveryWork: DispatchWorkItem?
+    private var lockObservationTimer: Timer?
     private var alertLevels: [String: Int] = [:]
     private var pendingAlerts = Set<String>()
     private var sessionAlertLevels: [String: Int] = [:]
@@ -182,8 +183,6 @@ final class Monitor: ObservableObject {
             return
         }
         bluetooth.didUpdate = { [weak self] in self?.publishDevices() }
-        allowMonitoringReads()
-        startTimer()
         scheduleUpdates()
         presence.start { [weak self] in
             Task { @MainActor in self?.devicePresenceChanged() }
@@ -193,14 +192,20 @@ final class Monitor: ObservableObject {
                 [weak self] _ in Task { @MainActor in self?.devicePresenceChanged() }
             })
         }
-        refresh()
+        if lifecycle.runs {
+            allowMonitoringReads()
+            startTimer()
+            refresh()
+        } else {
+            bluetooth.setSuspended(true)
+        }
         refreshSystemSettings()
-        sessionEvents.start { [weak self] event in self?.handleLifecycle(event) }
     }
 
-    func appActivated() {
-        refreshSystemSettings()
-        handleLifecycle(.appActivated)
+    func observeSessionEvents() {
+        guard !isDemonstration else { return }
+        sessionEvents.start { [weak self] event in self?.handleLifecycle(event) }
+        if MonitoringSessionEvents.screenLockStatus() == true { handleLifecycle(.lock) }
     }
 
     func stop() {
@@ -209,8 +214,22 @@ final class Monitor: ObservableObject {
     }
 
     private func handleLifecycle(_ event: MonitoringLifecycle.Event) {
-        guard monitoringStarted, !isDemonstration else { return }
-        switch lifecycle.apply(event) {
+        guard !isDemonstration else { return }
+        let action = lifecycle.apply(event)
+        if lifecycle.isLocked, !lifecycle.terminated {
+            if lockObservationTimer == nil {
+                lockObservationTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
+                    MainActor.assumeIsolated {
+                        if MonitoringSessionEvents.screenLockStatus() == false { self?.handleLifecycle(.unlock) }
+                    }
+                }
+            }
+        } else {
+            lockObservationTimer?.invalidate()
+            lockObservationTimer = nil
+        }
+        guard monitoringStarted else { return }
+        switch action {
         case .none: break
         case .suspend:
             pauseMonitoring()
@@ -375,6 +394,7 @@ final class Monitor: ObservableObject {
             independentControllerIDs = result.controllerIndependentIDs
             knownTargets = result.targets
             discoveryDiagnostics = result.diagnostics
+            if !result.scanFailed { lifecycle.confirmedInventory() }
         }
         systemControllers = controllerSystem.independentSamples(existingNativeRows: visiblePhysicalDevices,
             provenIndependentIDs: independentControllerIDs, known: job.controllers)
@@ -528,9 +548,11 @@ final class Monitor: ObservableObject {
         let native = visiblePhysicalDevices
         let independent = ControllerSystemBattery.canPublish(existingNativeRows: native,
             provenIndependentIDs: independentControllerIDs) ? systemControllers : []
-        let current = Set((native + independent).filter(hasTemporaryIdentity).map(\.id))
-        sessionHidden.formIntersection(current)
-        sessionAlertLevels = sessionAlertLevels.filter { current.contains($0.key) }
+        if lifecycle.hasCurrentInventory {
+            let current = Set((native + independent).filter(hasTemporaryIdentity).map(\.id))
+            sessionHidden.formIntersection(current)
+            sessionAlertLevels = sessionAlertLevels.filter { current.contains($0.key) }
+        }
         devices = preferences.grouped(native + independent).filter { !$0.isUnlinked }
         var refreshed = preferences
         for device in native {
@@ -597,6 +619,7 @@ final class Monitor: ObservableObject {
     }
 
     private func checkAlerts() {
+        guard lifecycle.hasCurrentInventory else { return }
         guard notificationAccess == .allowed else { return }
         var changed = false
         for device in devices {

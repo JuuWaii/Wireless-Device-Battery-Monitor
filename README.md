@@ -4,7 +4,7 @@
 
 在菜单栏查看鼠标、键盘、耳机和手柄的电量。展开面板可查看连接方式、读数精度和暂无读数的原因。支持 macOS 13 或更新版本，通用安装包同时适用于 Apple 芯片与 Intel Mac。
 
-[下载最新版 macOS 安装包](https://github.com/JuuWaii/Wireless-Device-Battery-Monitor/releases/latest) · [设备兼容性](macos/VALIDATION.md) · [本地构建](macos/README.md)
+[下载最新版 macOS 安装包](https://github.com/JuuWaii/Wireless-Device-Battery-Monitor/releases) · [设备兼容性](macos/VALIDATION.md) · [本地构建](macos/README.md)
 
 此 macOS 分支由 JuuWaii 独立维护，原项目作者为 ZGMFX01A。Windows 版由原项目维护。[原版 Windows 说明](README.windows.md) · [原版 Windows 下载](https://github.com/ZGMFX01A/Wireless-Device-Battery-Monitor/releases)
 

@@ -41,6 +41,7 @@ final class BluetoothBattery: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     }
     private var knownRead: KnownRead?
     private var suspended = false
+    private var reconnectAfterClose = Set<UUID>()
     private let clock = ContinuousClock()
     private lazy var epoch = clock.now
     var didUpdate: (() -> Void)?
@@ -133,7 +134,11 @@ final class BluetoothBattery: NSObject, CBCentralManagerDelegate, CBPeripheralDe
     func setSuspended(_ suspended: Bool) {
         guard self.suspended != suspended else { return }
         self.suspended = suspended
-        guard suspended else { return }
+        guard suspended else {
+            reconnectAfterClose = Set(closing.keys)
+            return
+        }
+        reconnectAfterClose.removeAll()
         for session in Array(sessions.values) { retire(session) }
         connected.removeAll()
         publish()
@@ -166,6 +171,7 @@ final class BluetoothBattery: NSObject, CBCentralManagerDelegate, CBPeripheralDe
         sessions.removeAll()
         connected.removeAll()
         closing.removeAll()
+        reconnectAfterClose.removeAll()
         if let waiting = knownRead?.waiting {
             for id in waiting { finishKnown(id, .init(failed: 1)) }
         }
@@ -368,7 +374,11 @@ final class BluetoothBattery: NSObject, CBCentralManagerDelegate, CBPeripheralDe
             return
         }
         if connected[id] === peripheral { connected.removeValue(forKey: id) }
-        publish()
+        if reconnectAfterClose.remove(id) != nil, tracked.contains(BASRows.parentID(id)) {
+            refresh(remembered: tracked)
+        } else {
+            publish()
+        }
     }
 
     private func publish() {

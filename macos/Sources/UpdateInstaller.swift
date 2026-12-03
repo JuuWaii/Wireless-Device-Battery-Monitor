@@ -182,6 +182,11 @@ enum UpdateInstaller {
             try? input.close()
             if process.isRunning { process.terminate() }
         }
+
+        func waitUntilExit() -> Int32 {
+            process.waitUntilExit()
+            return process.terminationStatus
+        }
     }
 
     static func startHelper(_ plan: Transaction, executable: URL, pid: pid_t) throws -> PreparedHelper {
@@ -233,11 +238,7 @@ enum UpdateInstaller {
         var parentExited = false
         do {
             try apply(plan, policy: policy, beforeSwap: {
-                do {
-                    try FileHandle.standardOutput.write(contentsOf: Data([1]))
-                    guard try FileHandle.standardInput.read(upToCount: 1) == Data([1]) else { return false }
-                } catch { return false }
-                parentExited = waitForExit(oldPID)
+                parentExited = awaitCommitAndExit(oldPID)
                 return parentExited
             }, launch: { launch($0, receipt: $1) })
             return true
@@ -248,6 +249,14 @@ enum UpdateInstaller {
             }
             return false
         }
+    }
+
+    static func awaitCommitAndExit(_ oldPID: pid_t) -> Bool {
+        do {
+            try FileHandle.standardOutput.write(contentsOf: Data([1]))
+            guard try FileHandle.standardInput.read(upToCount: 1) == Data([1]) else { return false }
+        } catch { return false }
+        return waitForExit(oldPID)
     }
 
     static func waitForExit(_ pid: pid_t, timeout: TimeInterval = 10) -> Bool {

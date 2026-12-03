@@ -6,12 +6,13 @@ import Foundation
 struct UpdateInstallationTests {
     static func main() throws {
         let fixture = UpdateInstaller.fixtureIdentifier
-        if CommandLine.arguments.count == 5, CommandLine.arguments[1] == "--apply-fixture",
-           let pid = Int32(CommandLine.arguments[3]) {
+        if CommandLine.arguments.count == 4, CommandLine.arguments[1] == "--update-apply",
+           let pid = Int32(CommandLine.arguments[3]),
+           let publicKey = ProcessInfo.processInfo.environment["WDBM_INSTALL_TEST_PUBLIC_KEY"] {
             let ticket = URL(fileURLWithPath: CommandLine.arguments[2])
             let plan = try JSONDecoder().decode(UpdateInstaller.Transaction.self, from: Data(contentsOf: ticket))
-            guard UpdateInstaller.waitForExit(pid) else { throw TestFailure.check }
-            try UpdateInstaller.apply(plan, policy: .localFixture(key: CommandLine.arguments[4])) {
+            try UpdateInstaller.apply(plan, policy: .localFixture(key: publicKey),
+                                      beforeSwap: { UpdateInstaller.awaitCommitAndExit(pid) }) {
                 UpdateInstaller.launch($0, receipt: $1, identifier: fixture)
             }
             return
@@ -81,21 +82,23 @@ struct UpdateInstallationTests {
         }
         let oldProcess = Process()
         oldProcess.executableURL = URL(fileURLWithPath: "/bin/sleep")
-        oldProcess.arguments = ["1"]
+        oldProcess.arguments = ["30"]
         try oldProcess.run()
-
-        let helper = Process()
-        helper.executableURL = URL(fileURLWithPath: CommandLine.arguments[0])
-        helper.arguments = ["--apply-fixture", plan.ticket.path, String(oldProcess.processIdentifier), publicKey]
-        try helper.run()
-        Thread.sleep(forTimeInterval: 0.2)
+        defer { if oldProcess.isRunning { oldProcess.terminate() } }
+        setenv("WDBM_INSTALL_TEST_PUBLIC_KEY", publicKey, 1)
+        defer { unsetenv("WDBM_INSTALL_TEST_PUBLIC_KEY") }
+        let helper = try UpdateInstaller.startHelper(plan, executable: URL(fileURLWithPath: CommandLine.arguments[0]),
+                                                     pid: oldProcess.processIdentifier)
+        defer { helper.cancel() }
         guard fixtureVersion(installed) == old else { throw TestFailure.check }
+        try helper.commit()
+        guard fixtureVersion(installed) == old else { throw TestFailure.check }
+        oldProcess.terminate()
         oldProcess.waitUntilExit()
-        helper.waitUntilExit()
-        guard helper.terminationStatus == 0 else { throw TestFailure.check }
+        guard helper.waitUntilExit() == 0 else { throw TestFailure.check }
         guard fixtureVersion(installed) == version,
               !FileManager.default.fileExists(atPath: plan.directory.path) else { throw TestFailure.check }
-        print("PASS local signed update to \(version), LaunchServices start, launch receipt and cleanup")
+        print("PASS ready/commit handshake, local signed update to \(version), LaunchServices receipt and cleanup")
     }
 
     private enum TestFailure: Error { case check }
